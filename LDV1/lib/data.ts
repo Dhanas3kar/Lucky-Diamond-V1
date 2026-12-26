@@ -64,10 +64,26 @@ export async function fetchResults(date?: string): Promise<FetchResultsResponse>
  */
 export async function fetchResultsRange(
   from: string,
-  to: string
+  to: string,
+  options?: {
+    includeToday?: boolean;
+    includeEmpty?: boolean;
+    order?: "asc" | "desc";
+    refresh?: boolean;
+  }
 ): Promise<FetchResultsResponse> {
   const ts = Date.now();
-  const url = `/api/results?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&_t=${ts}`;
+  const params = new URLSearchParams({
+    from,
+    to,
+    _t: String(ts),
+  });
+  if (options?.includeToday) params.set("includeToday", "true");
+  if (options?.includeEmpty) params.set("includeEmpty", "true");
+  if (options?.order) params.set("order", options.order);
+  if (options?.refresh) params.set("refresh", "true");
+
+  const url = `/api/results?${params.toString()}`;
   try {
     const res = await fetch(url, {
       cache: "no-store",

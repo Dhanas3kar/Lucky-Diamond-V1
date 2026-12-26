@@ -291,6 +291,181 @@ export interface SheetFetchResult {
   message?: string;
 }
 
+type SheetCsvCacheEntry = {
+  status: "success" | "empty" | "auth_required" | "not_found" | "network_error";
+  records: SheetRowRecord[];
+  message?: string;
+  timestamp: number;
+};
+
+const SHEET_CACHE = new Map<string, SheetCsvCacheEntry>();
+const SHEET_IN_FLIGHT = new Map<string, Promise<SheetCsvCacheEntry>>();
+const SHEET_LAST_WARN = new Map<string, number>();
+const SHEET_CACHE_TTL_MS = 2000;
+const SHEET_WARN_COOLDOWN_MS = 30_000;
+
+function extractSheetId(sheetIdOrUrl: string): string {
+  const raw = sheetIdOrUrl.trim();
+  const idMatch = raw.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  return idMatch ? idMatch[1] : raw.replace(/^https?:\/\/[^\/]+\//, "").split("/")[0].trim();
+}
+
+function logSheetWarningOnce(sheetId: string, err: any) {
+  if (err?.name === "AbortError") return;
+  const now = Date.now();
+  const last = SHEET_LAST_WARN.get(sheetId) || 0;
+  if (now - last < SHEET_WARN_COOLDOWN_MS) return;
+  SHEET_LAST_WARN.set(sheetId, now);
+  const causeCode = err?.cause?.code ? ` (${err.cause.code})` : "";
+  console.warn(`Google Sheet sync notice: ${err?.message || err}${causeCode}`);
+}
+
+async function fetchSheetCsvWithRetry(url: string): Promise<Response> {
+  let lastErr: any;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          Accept: "text/csv,text/plain,*/*",
+          "Cache-Control": "no-cache, no-store, must-revalidate",
+          Pragma: "no-cache",
+        },
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      clearTimeout(timeout);
+      return res;
+    } catch (err: any) {
+      clearTimeout(timeout);
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function loadSheetEntry(sheetIdOrUrl: string): Promise<SheetCsvCacheEntry> {
+  const sheetId = extractSheetId(sheetIdOrUrl);
+  if (!sheetId) {
+    return {
+      status: "not_found",
+      records: [],
+      message: "No sheet ID or URL provided",
+      timestamp: Date.now(),
+    };
+  }
+
+  const cached = SHEET_CACHE.get(sheetId);
+  if (cached && cached.status === "success" && Date.now() - cached.timestamp < SHEET_CACHE_TTL_MS) {
+    return cached;
+  }
+
+  const inflight = SHEET_IN_FLIGHT.get(sheetId);
+  if (inflight) return inflight;
+
+  const url = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&id=${sheetId}&t=${Date.now()}`;
+
+  const promise = (async (): Promise<SheetCsvCacheEntry> => {
+    try {
+      const res = await fetchSheetCsvWithRetry(url);
+
+      if (res.status === 404) {
+        return {
+          status: "not_found",
+          records: [],
+          message: "Google Sheet not found. Please verify the Sheet ID.",
+          timestamp: Date.now(),
+        };
+      }
+
+      if (!res.ok) {
+        if (cached && cached.records.length > 0) return cached;
+        return {
+          status: "network_error",
+          records: [],
+          message: `Google Sheets returned HTTP ${res.status}`,
+          timestamp: Date.now(),
+        };
+      }
+
+      const csvText = await res.text();
+
+      if (csvText.includes("<!DOCTYPE html>") && (csvText.includes("Sign in") || csvText.includes("ServiceLogin"))) {
+        return {
+          status: "auth_required",
+          records: [],
+          message: "Google Sheet requires authentication. Set sharing to 'Anyone with the link can view'.",
+          timestamp: Date.now(),
+        };
+      }
+
+      if (!csvText || csvText.trim().length === 0) {
+        return {
+          status: "empty",
+          records: [],
+          message: "Connected to Google Sheet successfully! The sheet is currently empty. Add your draw rows to publish results.",
+          timestamp: Date.now(),
+        };
+      }
+
+      const records = parseSheetData(csvText);
+      if (records.length === 0) {
+        return {
+          status: "empty",
+          records: [],
+          message: "Connected to Google Sheet successfully! No valid data rows found. Ensure row 1 has the column headers.",
+          timestamp: Date.now(),
+        };
+      }
+
+      // Successful sync clears warning cooldown
+      SHEET_LAST_WARN.delete(sheetId);
+      const entry: SheetCsvCacheEntry = {
+        status: "success",
+        records,
+        message: `Synchronized ${records.length} records successfully.`,
+        timestamp: Date.now(),
+      };
+      SHEET_CACHE.set(sheetId, entry);
+      return entry;
+    } catch (err: any) {
+      logSheetWarningOnce(sheetId, err);
+      // Graceful stale fallback during transient network blips
+      if (cached && cached.records.length > 0) {
+        return cached;
+      }
+      return {
+        status: "network_error",
+        records: [],
+        message: err?.message || "Failed to reach Google Sheets.",
+        timestamp: Date.now(),
+      };
+    } finally {
+      SHEET_IN_FLIGHT.delete(sheetId);
+    }
+  })();
+
+  SHEET_IN_FLIGHT.set(sheetId, promise);
+  return promise;
+}
+
+/**
+ * Fetches all normalized records from a public Google Sheet CSV export.
+ * Shares a deduplicated cache and stale fallback with fetchGoogleSheetResults.
+ */
+export async function fetchAllGoogleSheetRecords(
+  sheetIdOrUrl: string
+): Promise<SheetRowRecord[]> {
+  if (!sheetIdOrUrl) return [];
+  const entry = await loadSheetEntry(sheetIdOrUrl);
+  return entry.records;
+}
+
 /**
  * Fetch and parse a public Google Sheet as CSV directly from Google's real-time export endpoint.
  */
@@ -309,105 +484,26 @@ export async function fetchGoogleSheetResults(
     };
   }
 
-  const raw = sheetIdOrUrl.trim();
-  const idMatch = raw.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-  const sheetId = idMatch ? idMatch[1] : raw.replace(/^https?:\/\/[^\/]+\//, "").split("/")[0].trim();
+  const entry = await loadSheetEntry(sheetIdOrUrl);
 
-  // Direct export URL with dynamic timestamp to completely bypass Google CDN cache
-  const url = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&id=${sheetId}&t=${Date.now()}`;
-
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3000);
-
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        Accept: "text/csv,text/plain,*/*",
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-        Pragma: "no-cache",
-      },
-      signal: controller.signal,
-      cache: "no-store",
-    });
-
-    clearTimeout(timeout);
-
-    if (res.status === 404) {
-      return {
-        success: false,
-        status: "not_found",
-        results: [],
-        totalRecords: 0,
-        message: "Google Sheet not found. Please verify the Sheet ID.",
-      };
-    }
-
-    if (!res.ok) {
-      return {
-        success: false,
-        status: "network_error",
-        results: [],
-        totalRecords: 0,
-        message: `Google Sheets returned HTTP ${res.status}`,
-      };
-    }
-
-    const csvText = await res.text();
-
-    // Check if Google redirected to login HTML
-    if (csvText.includes("<!DOCTYPE html>") && (csvText.includes("Sign in") || csvText.includes("ServiceLogin"))) {
-      return {
-        success: false,
-        status: "auth_required",
-        results: [],
-        totalRecords: 0,
-        message: "Google Sheet requires authentication. Set sharing to 'Anyone with the link can view'.",
-      };
-    }
-
-    // Check if sheet is empty
-    if (!csvText || csvText.trim().length === 0) {
-      return {
-        success: true,
-        status: "empty",
-        results: [],
-        totalRecords: 0,
-        message: "Connected to Google Sheet successfully! The sheet is currently empty. Add your draw rows to publish results.",
-      };
-    }
-
-    const records = parseSheetData(csvText);
-    if (records.length === 0) {
-      return {
-        success: true,
-        status: "empty",
-        results: [],
-        totalRecords: 0,
-        message: "Connected to Google Sheet successfully! No valid data rows found. Ensure row 1 has the column headers.",
-      };
-    }
-
-    const { results, effectiveDate } = buildDrawResultsForDate(records, targetDMY, isExplicitDate);
-
+  if (entry.status !== "success") {
     return {
-      success: true,
-      status: "success",
-      results,
-      totalRecords: records.length,
-      effectiveDate,
-      message: `Synchronized ${records.length} records successfully.`,
-    };
-  } catch (err: any) {
-    if (err?.name !== "AbortError") {
-      console.warn("Google Sheet sync notice:", err?.message || err);
-    }
-    return {
-      success: false,
-      status: "network_error",
+      success: entry.status === "empty",
+      status: entry.status,
       results: [],
       totalRecords: 0,
-      message: err?.message || "Failed to reach Google Sheets.",
+      message: entry.message,
     };
   }
+
+  const { results, effectiveDate } = buildDrawResultsForDate(entry.records, targetDMY, isExplicitDate);
+
+  return {
+    success: true,
+    status: "success",
+    results,
+    totalRecords: entry.records.length,
+    effectiveDate,
+    message: entry.message,
+  };
 }

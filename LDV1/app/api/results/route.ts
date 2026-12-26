@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import type { DrawResult, PrizeCategory } from "@/lib/types";
-import { fetchGoogleSheetResults } from "@/lib/google-sheets";
+import { fetchGoogleSheetResults, fetchAllGoogleSheetRecords, type SheetRowRecord } from "@/lib/google-sheets";
 import { SYNTHETIC_ARCHIVE } from "@/lib/synthetic-archive";
 import { getTodayIST, getExpectedDrawNumber } from "@/lib/data";
 
@@ -211,8 +211,12 @@ export async function GET(request: NextRequest) {
   // Determine target dates in IST (resets at 12:00 AM IST every night)
   const { dmy: todayDMY, ymd: todayYMD } = getTodayIST();
 
-  // ── Date Range Query (Previous Results range view, excluding today) ─────
+  // ── Date Range Query (Previous Results range view & 30-day Charts) ──────
   if (fromParam && toParam) {
+    const includeToday = searchParams.get("includeToday") === "true";
+    const includeEmpty = searchParams.get("includeEmpty") === "true";
+    const order = searchParams.get("order") === "asc" ? "asc" : "desc";
+
     const fromYMD = toYMD(fromParam);
     const toYMDVal = toYMD(toParam);
     const [fy, fm, fd] = fromYMD.split("-").map(Number);
@@ -220,38 +224,151 @@ export async function GET(request: NextRequest) {
     const startUtc = Date.UTC(fy, fm - 1, fd);
     const endUtc = Date.UTC(ty, tm - 1, td);
     const [cy, cm, cd] = todayYMD.split("-").map(Number);
-    const yesterdayUtc = Date.UTC(cy, cm - 1, cd - 1);
+    const capUtc = includeToday
+      ? Date.UTC(cy, cm - 1, cd)
+      : Date.UTC(cy, cm - 1, cd - 1);
 
-    const effectiveEnd = Math.min(endUtc, yesterdayUtc);
+    const effectiveEnd = Math.min(endUtc, capUtc);
+    const rangeCacheKey = `range_${sheetConfig ? "sheet_" : ""}${fromYMD}_${toYMDVal}_${includeToday ? 1 : 0}_${includeEmpty ? 1 : 0}_${order}`;
+
+    if (refreshParam) {
+      RUNTIME_CACHE.delete(rangeCacheKey);
+    } else {
+      const cached = RUNTIME_CACHE.get(rangeCacheKey);
+      if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+        return NextResponse.json(cached.data, { headers: CACHE_HEADERS });
+      }
+    }
+
+    // Fetch Google Sheets records if configured (deduplicated)
+    const sheetByDate = new Map<string, SheetRowRecord[]>();
+    if (sheetConfig) {
+      const sheetAllKey = `sheet_all_records_${sheetConfig}`;
+      try {
+        let promise = IN_FLIGHT_REQUESTS.get(sheetAllKey);
+        if (!promise) {
+          promise = fetchAllGoogleSheetRecords(sheetConfig);
+          IN_FLIGHT_REQUESTS.set(sheetAllKey, promise);
+        }
+        const allRecords: SheetRowRecord[] = await promise;
+        IN_FLIGHT_REQUESTS.delete(sheetAllKey);
+        for (const rec of allRecords) {
+          const list = sheetByDate.get(rec.date) || [];
+          list.push(rec);
+          sheetByDate.set(rec.date, list);
+        }
+      } catch {
+        IN_FLIGHT_REQUESTS.delete(sheetAllKey);
+      }
+    }
+
     const rangeResults: DrawResult[] = [];
+    let hasSheetData = false;
+    let hasArchiveData = false;
 
     if (!isNaN(startUtc) && !isNaN(effectiveEnd) && startUtc <= effectiveEnd) {
-      const maxDays = 60;
-      let count = 0;
-      for (let t = effectiveEnd; t >= startUtc && count < maxDays; t -= 86400000) {
+      const maxDays = 93;
+      const days: number[] = [];
+      if (order === "asc") {
+        for (let t = startUtc; t <= effectiveEnd && days.length < maxDays; t += 86400000) {
+          days.push(t);
+        }
+      } else {
+        for (let t = effectiveEnd; t >= startUtc && days.length < maxDays; t -= 86400000) {
+          days.push(t);
+        }
+      }
+
+      for (const t of days) {
         const dt = new Date(t);
         const dd = String(dt.getUTCDate()).padStart(2, "0");
         const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
         const yyyy = String(dt.getUTCFullYear());
         const dmy = `${dd}-${mm}-${yyyy}`;
-        if (SYNTHETIC_ARCHIVE[dmy]) {
-          rangeResults.push(...getFallbackResults(dmy));
+        const ymd = `${yyyy}-${mm}-${dd}`;
+
+        const sheetRows = sheetByDate.get(dmy);
+        const archiveRows = SYNTHETIC_ARCHIVE[dmy];
+
+        if (sheetRows && sheetRows.some((r) => r.status === "published")) {
+          hasSheetData = true;
         }
-        count++;
+        if (archiveRows) {
+          hasArchiveData = true;
+        }
+
+        if ((sheetRows && sheetRows.length > 0) || archiveRows || includeEmpty) {
+          const dayResults: DrawResult[] = DRAW_DEFINITIONS.map((def, i) => {
+            const sRec = sheetRows?.find((r) => r.drawId === def.id);
+            const aRec = archiveRows?.[i];
+
+            if (sRec && (sRec.status === "published" || sRec.p1)) {
+              const p1 = sRec.p1;
+              const p2 = sRec.p2 ?? (p1 && p1.length >= 2 ? p1.slice(-2) : null);
+              return {
+                drawId: def.id,
+                drawName: def.name,
+                drawNumber: sRec.drawNumber || aRec?.drawNo || getExpectedDrawNumber(dmy, i),
+                date: dmy,
+                isoDate: ymd,
+                time: sRec.time || def.time,
+                status: p1 ? ("published" as const) : ("awaiting" as const),
+                prizes: makePrizes([p1, p2]),
+              };
+            }
+
+            if (aRec) {
+              const p1 = aRec.p1 ?? null;
+              const p2 = aRec.p2 ?? (p1 && p1.length >= 2 ? p1.slice(-2) : null);
+              return {
+                drawId: def.id,
+                drawName: def.name,
+                drawNumber: aRec.drawNo ?? getExpectedDrawNumber(dmy, i),
+                date: dmy,
+                isoDate: ymd,
+                time: def.time,
+                status: p1 ? ("published" as const) : ("awaiting" as const),
+                prizes: makePrizes([p1, p2]),
+              };
+            }
+
+            return {
+              drawId: def.id,
+              drawName: def.name,
+              drawNumber: getExpectedDrawNumber(dmy, i),
+              date: dmy,
+              isoDate: ymd,
+              time: def.time,
+              status: "awaiting" as const,
+              prizes: makePrizes([null, null]),
+            };
+          });
+
+          rangeResults.push(...dayResults);
+        }
       }
     }
 
-    return NextResponse.json(
-      {
-        success: true,
-        source: "range_archive",
-        from: fromYMD,
-        to: toYMDVal,
-        results: rangeResults,
-        count: rangeResults.length,
-      },
-      { headers: CACHE_HEADERS }
-    );
+    const source =
+      hasSheetData && hasArchiveData
+        ? "sheets_and_archive"
+        : hasSheetData
+        ? "google_sheets"
+        : hasArchiveData
+        ? "range_archive"
+        : "empty_range";
+
+    const payload = {
+      success: true,
+      source,
+      from: fromYMD,
+      to: toYMDVal,
+      results: rangeResults,
+      count: rangeResults.length,
+    };
+    RUNTIME_CACHE.set(rangeCacheKey, { data: payload, timestamp: Date.now() });
+
+    return NextResponse.json(payload, { headers: CACHE_HEADERS });
   }
 
   const targetDMY = dateParam ? toDMY(dateParam) : todayDMY;

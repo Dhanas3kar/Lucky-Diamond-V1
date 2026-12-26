@@ -17,7 +17,7 @@ import { Footer } from "@/components/footer";
 import { HomeSection } from "@/components/sections/home-section";
 import { HistorySection } from "@/components/sections/history-section";
 import { ScheduleSection } from "@/components/sections/schedule-section";
-import { DownloadsSection } from "@/components/sections/downloads-section";
+import { ChartsSection } from "@/components/sections/charts-section";
 
 export default function DiamondLotteryPage() {
   // ── State ──────────────────────────────────────────────────────────────
@@ -136,8 +136,8 @@ export default function DiamondLotteryPage() {
             <ScheduleSection todayResults={todayResults} />
           )}
 
-          {section === "downloads" && (
-            <DownloadsSection initialRecords={todayResults} />
+          {section === "charts" && (
+            <ChartsSection todayResults={todayResults} activeDate={resultDate} />
           )}
         </div>
 

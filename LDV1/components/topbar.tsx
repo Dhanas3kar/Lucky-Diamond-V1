@@ -9,11 +9,11 @@
 "use client";
 
 import Image from "next/image";
-import { Home, CalendarCheck, History, FileDown, Clock3 } from "lucide-react";
+import { Home, CalendarCheck, History, FileSpreadsheet, Clock3 } from "lucide-react";
 import { DRAWS } from "@/lib/data";
 import type { DrawResult } from "@/lib/types";
 
-export type SectionId = "home" | "history" | "schedule" | "downloads";
+export type SectionId = "home" | "history" | "schedule" | "charts";
 
 interface NavItem {
   key: string;
@@ -26,7 +26,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { key: "home-results", sectionId: "home", label: "Today Result", icon: CalendarCheck, target: "results" },
   { key: "history", sectionId: "history", label: "Previous Result", icon: History },
-  { key: "downloads", sectionId: "downloads", label: "Result File Download", icon: FileDown },
+  { key: "charts", sectionId: "charts", label: "Charts", icon: FileSpreadsheet },
   { key: "schedule", sectionId: "schedule", label: "Draw Schedule", icon: Clock3 },
 ];
 
